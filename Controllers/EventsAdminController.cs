@@ -18,12 +18,14 @@ namespace EVoting.Api.Controllers
         private readonly ApiDbContext _db;
         private readonly IAuditService _audit;
         private readonly IEventStateService _state;
+        private readonly IConfiguration _config;
 
-        public EventsAdminController(ApiDbContext db, IAuditService audit, IEventStateService state)
+        public EventsAdminController(ApiDbContext db, IAuditService audit, IEventStateService state, IConfiguration config)
         {
             _db = db;
             _audit = audit;
             _state = state;
+            _config = config;
         }
 
         // ── Reads ────────────────────────────────────────────────────────────
@@ -435,18 +437,27 @@ namespace EVoting.Api.Controllers
             }
 
             // Only ONE election can be open at a time, so two active events must never share a time window
-            // (the scheduler would otherwise open both).
+            // (the scheduler would otherwise open both). Exception (ConcurrentEvents option): two Representative elections
+            // may overlap when they share no branch.
             if (scheduleChanged)
             {
-                var clash = await _db.Events.AsNoTracking()
+                bool allowed = ConcurrentEvents.Allowed(_config);
+                var overlapping = await _db.Events.AsNoTracking()
                     .Where(e => e.IsActive && (exceptId == null || e.EventId != exceptId)
                              && e.ScheduleFrom < r.ScheduleTo && e.ScheduleTo > r.ScheduleFrom)
                     .OrderBy(e => e.ScheduleFrom).ThenBy(e => e.EventId)
-                    .Select(e => e.Title).Take(3).ToListAsync(ct);
+                    .Select(e => new { e.Title, e.EventType, BranchIds = e.EventBranches.Select(b => b.BranchId).ToList() })
+                    .ToListAsync(ct);
+                var clash = overlapping
+                    .Where(e => !ConcurrentEvents.MayRunTogether(typeOfEvent, e.EventType, allowed) || e.BranchIds.Intersect(ids).Any())
+                    .Select(e => e.Title).Take(3).ToList();
                 if (clash.Count > 0)
                     return Fail(StatusCodes.Status409Conflict,
                         $"This schedule overlaps with: {string.Join(", ", clash.Select(t => $"\"{t}\""))}.",
-                        "SCHEDULE_CONFLICT", "Only one election can run at a time — choose a window that does not overlap.",
+                        "SCHEDULE_CONFLICT",
+                        allowed && typeOfEvent == EventTypes.Representative
+                            ? "Representative elections may overlap only with other Representative elections that share no branch."
+                            : "Only one election can run at a time — choose a window that does not overlap.",
                         new() { ["scheduleFrom"] = "Overlaps an existing event." });
             }
             return null;
