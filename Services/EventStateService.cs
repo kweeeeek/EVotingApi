@@ -23,7 +23,7 @@ namespace EVoting.Api.Services
 
     /// <summary>
     /// The ONE place that opens/closes elections. Used by the Admin endpoints, the legacy PATCH /events/{id}/status
-    /// and (for its lock) the scheduler. Guarantees: single-open invariant, atomic transition, audit trail,
+    /// and (for its lock) the scheduler. Guarantees: single-open invariant (except Representative elections under the ConcurrentEvents option), atomic transition, audit trail,
     /// cache eviction and live push to kiosks + admins.
     /// </summary>
     public interface IEventStateService
@@ -37,7 +37,8 @@ namespace EVoting.Api.Services
 
     public sealed class EventStateService : IEventStateService
     {
-        public const string CacheKeyCurrentEvent = "current_open_event";
+        // Holds the LIST of open elections (was one election under "current_open_event"; new name so an old entry is never misread).
+        public const string CacheKeyCurrentEvent = "current_open_events";
 
         /// <summary>Serialises state transitions inside this process (manual open/close and the scheduler).</summary>
         public static readonly SemaphoreSlim Gate = new(1, 1);
@@ -48,10 +49,13 @@ namespace EVoting.Api.Services
         private readonly IHubContext<ElectionHub> _hub;
         private readonly ILogger<EventStateService> _logger;
         private readonly IEventOpenGate _gate;
+        private readonly IConfiguration _config;
 
         public EventStateService(ApiDbContext db, IAuditService audit, IDistributedCache cache,
-                                 IHubContext<ElectionHub> hub, ILogger<EventStateService> logger, IEventOpenGate gate)
+                                 IHubContext<ElectionHub> hub, ILogger<EventStateService> logger, IEventOpenGate gate,
+                                 IConfiguration config)
         {
+            _config = config;
             _db = db;
             _audit = audit;
             _cache = cache;
@@ -87,9 +91,14 @@ namespace EVoting.Api.Services
                     };
                 }
 
-                var others = await _db.Events
+                // Open elections that cannot stay open next to this one (all of them unless the ConcurrentEvents option lets
+                // Representative elections run together).
+                bool allowed = ConcurrentEvents.Allowed(_config);
+                var others = (await _db.Events
                     .Where(e => e.IsActive && e.Status == "Opened" && e.EventId != eventId)
-                    .ToListAsync(ct);
+                    .ToListAsync(ct))
+                    .Where(o => !ConcurrentEvents.MayRunTogether(ev.EventType, o.EventType, allowed))
+                    .ToList();
 
                 if (others.Count > 0 && !closeOthers)
                     return new EventStateResult

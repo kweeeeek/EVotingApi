@@ -36,7 +36,7 @@ namespace EVoting.Api.Controllers
     [Route("api/v1/events")]
     public class EventsController : ControllerBase
     {
-        private const string CacheKeyCurrentEvent = "current_open_event";
+        private const string CacheKeyCurrentEvent = EventStateService.CacheKeyCurrentEvent;
         private static string CandidatesCacheKey(int eventId) => $"candidates_{eventId}";
 
         private readonly ApiDbContext _db;
@@ -78,28 +78,49 @@ namespace EVoting.Api.Controllers
         // election are published. Read-only, same payload the Kiosk already receives.
         [HttpGet("current")]
         [Authorize(Roles = "Kiosk,Voter,Admin,Registration")]
-        public async Task<IActionResult> GetCurrent(CancellationToken ct)
+        // ?eventId=N answers that election when it is open (404 EVENT_NOT_OPEN otherwise): a kiosk pinned to its venue's election,
+        // or a Registration desk that chose one. Without it: the one open election, or 409 MULTIPLE_OPEN with the list when several
+        // Representative elections are open together (ConcurrentEvents option) - never a silent pick, a client that is not
+        // updated must not show a voter the wrong ballot.
+        public async Task<IActionResult> GetCurrent([FromQuery] int? eventId, CancellationToken ct)
         {
             if (!int.TryParse(_config["Cache:CurrentEventTtlSeconds"], out int ttlSeconds))
                 ttlSeconds = 60;
 
-            var cached = await GetCachedAsync<EventResponse>(CacheKeyCurrentEvent, ct);
-            if (cached != null) return Ok(cached);
+            var open = await GetCachedAsync<List<EventResponse>>(CacheKeyCurrentEvent, ct);
+            if (open == null)
+            {
+                var events = await _db.Events
+                    .AsNoTracking()
+                    .Include(e => e.EventBranches)
+                        .ThenInclude(eb => eb.Branch)
+                    .Where(e => e.Status == "Opened" && e.IsActive)
+                    .OrderBy(e => e.EventId)
+                    .ToListAsync(ct);
+                open = events.Select(MapEvent).ToList();
+                if (open.Count > 0)    // "nothing open" is not cached, as before
+                    await SetCachedAsync(CacheKeyCurrentEvent, open, TimeSpan.FromSeconds(ttlSeconds), ct);
+            }
 
-            var ev = await _db.Events
-                .AsNoTracking()
-                .Include(e => e.EventBranches)
-                    .ThenInclude(eb => eb.Branch)
-                .FirstOrDefaultAsync(e => e.Status == "Opened" && e.IsActive, ct);
+            if (eventId is int asked)
+            {
+                var one = open.FirstOrDefault(e => e.EventId == asked);
+                return one != null
+                    ? Ok(one)
+                    : NotFound(new ApiError { Error = "This election is not open.", Code = "EVENT_NOT_OPEN" });
+            }
 
-            if (ev == null)
+            if (open.Count == 0)
                 return NotFound(new ApiError { Error = "No election event is currently open." });
+            if (open.Count == 1)
+                return Ok(open[0]);
 
-            var response = MapEvent(ev);
-            await SetCachedAsync(CacheKeyCurrentEvent, response,
-                TimeSpan.FromSeconds(ttlSeconds), ct);
-
-            return Ok(response);
+            return Conflict(new
+            {
+                error = "More than one election is open. Choose the election.",
+                code = ConcurrentEvents.MultipleOpenCode,
+                events = open
+            });
         }
 
         // ── GET /api/v1/events ────────────────────────────────────────────────

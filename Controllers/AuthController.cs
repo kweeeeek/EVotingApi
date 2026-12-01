@@ -430,14 +430,27 @@ namespace EVoting.Api.Controllers
         public async Task<IActionResult> VoterVerify(
             [FromBody] VoterVerifyRequest req, CancellationToken ct)
         {
-            // Find the open event
-            var ev = await _db.Events
+            // Find the open event. Several Representative elections can be open together (ConcurrentEvents option): then the
+            // kiosk names its own (req.EventId), or - with no name - the voting pass / the member's branch decides below.
+            var openEvents = await _db.Events
                 .AsNoTracking()
                 .Include(e => e.EventBranches)
-                .FirstOrDefaultAsync(e => e.Status == "Opened" && e.IsActive, ct);
+                .Where(e => e.Status == "Opened" && e.IsActive)
+                .OrderBy(e => e.EventId)
+                .ToListAsync(ct);
 
-            if (ev == null)
+            if (openEvents.Count == 0)
                 return NotFound(new ApiError { Error = "No election event is currently open." });
+
+            Infrastructure.Entities.EventEntity? ev;
+            if (req.EventId is int askedEvent)
+            {
+                ev = openEvents.FirstOrDefault(e => e.EventId == askedEvent);
+                if (ev == null)
+                    return NotFound(new ApiError { Error = "The election of this kiosk is not open.", Code = "EVENT_NOT_OPEN" });
+            }
+            else
+                ev = openEvents.Count == 1 ? openEvents[0] : null;   // null: decided once the member is known
 
             // ── Who is this? ──────────────────────────────────────────────────
             // The account code is the member's IDENTITY. A voting pass (EVP1-..., the random token in the Registration QR) is
@@ -456,7 +469,7 @@ namespace EVoting.Api.Controllers
             if (string.IsNullOrWhiteSpace(mobilePrefix)) mobilePrefix = "MOBILE-";
             bool isMobileGateway = kioskId.StartsWith(mobilePrefix, StringComparison.OrdinalIgnoreCase);
             bool passRequired = !isMobileGateway &&
-                                ev.EventType == Infrastructure.Entities.EventTypes.GeneralAssembly &&
+                                (ev ?? openEvents[0]).EventType == Infrastructure.Entities.EventTypes.GeneralAssembly &&
                                 _config.GetValue("Security:VotingPass:RequiredAtGeneralAssemblyKiosks", false);
 
             Infrastructure.Entities.MemberEntity? member;
@@ -464,10 +477,11 @@ namespace EVoting.Api.Controllers
             {
                 var hash = VotingPass.Hash(passText!);
                 var vp = await _db.VotingPasses.AsNoTracking().FirstOrDefaultAsync(p => p.PassHash == hash, ct);
-                if (vp == null || vp.RevokedAt != null || vp.EventId != ev.EventId)
+                ev ??= vp == null ? null : openEvents.FirstOrDefault(e => e.EventId == vp.EventId);   // the pass names its election
+                if (vp == null || vp.RevokedAt != null || ev == null || vp.EventId != ev.EventId)
                 {
                     _logger.LogWarning("Voter verify: voting pass not valid for EventId={EventId} (unknown, revoked or other election) KioskId={KioskId}",
-                        ev.EventId, kioskId);
+                        ev?.EventId, kioskId);
                     return NotFound(new ApiError
                     {
                         Error = "This QR code is not valid for the election that is open now. Please go to the Registration desk.",
@@ -513,14 +527,43 @@ namespace EVoting.Api.Controllers
                     Detail = member.VotingRemarks ?? "Please see an administrator."
                 });
 
+            if (ev == null)
+            {
+                // Several elections open and no kiosk election named (mobile page): the member's branch leads to exactly one.
+                var mine = Services.ConcurrentEvents.ForBranch(openEvents, member.BranchId);
+                if (mine.Count > 1)
+                {
+                    _logger.LogError("Voter verify: MemberId={MemberId} BranchId={BranchId} is in {Count} open elections ({Ids}); refusing to guess.",
+                        member.MemberId, member.BranchId, mine.Count, string.Join(",", mine.Select(e => e.EventId)));
+                    return Conflict(new ApiError
+                    {
+                        Error = "Your branch is in more than one open election. Please see an administrator.",
+                        Code = "AMBIGUOUS_EVENT"
+                    });
+                }
+                if (mine.Count == 0)
+                    return StatusCode(403, new ApiError
+                    {
+                        Error = "Branch not assigned to this election.",
+                        Detail = $"Branch '{member.Branch?.BranchName}' is not participating in any open election."
+                    });
+                ev = mine[0];
+            }
+
             // Check branch is in this event
             bool branchAllowed = ev.EventBranches.Any(eb => eb.BranchId == member.BranchId);
             if (!branchAllowed)
+            {
+                // A venue kiosk of one election, a member of another election that is open now: wrong venue.
+                var elsewhere = Services.ConcurrentEvents.ForBranch(openEvents.Where(e => e.EventId != ev.EventId), member.BranchId);
                 return StatusCode(403, new ApiError
                 {
                     Error = "Branch not assigned to this election.",
-                    Detail = $"Branch '{member.Branch?.BranchName}' is not participating in this event."
+                    Detail = elsewhere.Count == 1
+                        ? $"Branch '{member.Branch?.BranchName}' votes in '{elsewhere[0].Title}' at {elsewhere[0].Venue}, not at this venue."
+                        : $"Branch '{member.Branch?.BranchName}' is not participating in this event."
                 });
+            }
 
             // Check if already voted
             bool hasVoted = await _db.VoterLogs

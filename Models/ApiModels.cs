@@ -37,6 +37,12 @@ namespace EVoting.Api.Models.Requests
 
         /// <summary>Optional: the voting pass, for clients that send it separately. Takes precedence over AccountCode.</summary>
         public string? VotingPass { get; set; }
+
+        /// <summary>
+        /// Optional: the election this kiosk serves (a venue kiosk pinned to its election when several Representative elections are
+        /// open together). Absent: the one open election, or - when several are open - the open election of the member's branch.
+        /// </summary>
+        public int? EventId { get; set; }
     }
 
     // ── Votes ─────────────────────────────────────────────────────────────────

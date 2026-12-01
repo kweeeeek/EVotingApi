@@ -729,11 +729,15 @@ namespace EVoting.Api.Controllers
         [RequirePermission(PermissionCodes.DashboardView)]
         public async Task<IActionResult> Dashboard(CancellationToken ct)
         {
-            // Fetch the current event first (needed for the totalVoted query below)
-            var currentEvent = await _db.Events
+            // Fetch the current event first (needed for the totalVoted query below). Several Representative elections can be open
+            // together (ConcurrentEvents option): currentEvent stays the first of them, openEvents lists every one.
+            var openEvents = await _db.Events
                 .AsNoTracking()
                 .Include(e => e.EventBranches)
-                .FirstOrDefaultAsync(e => e.Status == "Opened" && e.IsActive, ct);
+                .Where(e => e.Status == "Opened" && e.IsActive)
+                .OrderBy(e => e.EventId)
+                .ToListAsync(ct);
+            var currentEvent = openEvents.FirstOrDefault();
 
 
             int totalMembers = await _db.Members.CountAsync(m => m.IsActive, ct);
@@ -758,7 +762,8 @@ namespace EVoting.Api.Controllers
                     currentEvent.ScheduleFrom,
                     currentEvent.ScheduleTo,
                     branchCount = currentEvent.EventBranches.Count
-                }
+                },
+                openEvents = openEvents.Select(e => new { e.EventId, e.Title, e.Status, e.EventType, e.ScheduleFrom, e.ScheduleTo, branchCount = e.EventBranches.Count })
             });
         }
     }

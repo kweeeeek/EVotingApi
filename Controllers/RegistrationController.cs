@@ -117,16 +117,8 @@ namespace EVoting.Api.Controllers
             if (req?.DeskNo is int d && !ValidDesk(d))
                 return BadRequest(new ApiError { Error = $"Desk must be a number from 1 to {MaxDeskNo}.", Code = "INVALID_DESK" });
 
-            var ev = await _db.Events.AsNoTracking().FirstOrDefaultAsync(e => e.Status == "Opened" && e.IsActive, ct);
-            if (ev == null)
-                return Conflict(new ApiError { Error = "No election event is currently open.", Code = "NO_OPEN_EVENT" });
-            if (req?.EventId is int asked && asked != ev.EventId)
-                return Conflict(new ApiError
-                {
-                    Error = "The open election has changed. Reload the page before issuing.",
-                    Detail = $"Asked for event {asked}; the open event is {ev.EventId}.",
-                    Code = "EVENT_CHANGED"
-                });
+            var (ev, refused) = await IssuingEventAsync(req?.EventId, id, ct);
+            if (refused != null) return refused;
 
             var member = await _db.Members.FindAsync(new object[] { id }, ct);
             if (member == null)
@@ -225,17 +217,23 @@ namespace EVoting.Api.Controllers
             var namedIds = req.Items.Where(i => i.EventId.HasValue).Select(i => i.EventId!.Value).Distinct().ToList();
             var events = await _db.Events.AsNoTracking()
                 .Where(e => namedIds.Contains(e.EventId) || e.IsActive)
-                .Select(e => new { e.EventId, e.Status, e.IsActive, e.ScheduleFrom, e.ScheduleTo })
+                .Select(e => new { e.EventId, e.Status, e.IsActive, e.ScheduleFrom, e.ScheduleTo,
+                                   BranchIds = e.EventBranches.Select(b => b.BranchId).ToList() })
                 .ToListAsync(ct);
             var known = events.Select(e => e.EventId).ToHashSet();
-            var open = events.FirstOrDefault(e => e.Status == "Opened" && e.IsActive);
 
-            int? EventFor(QrIssuanceBulkItemRequest item)
+            // Several Representative elections can share a time window (ConcurrentEvents option): an election of the member's own
+            // branch is preferred, so an old item lands on the right one.
+            int? EventFor(QrIssuanceBulkItemRequest item, int? branchId)
             {
                 if (item.EventId is int id) return known.Contains(id) ? id : null; // null: names an election that was deleted
                 var at = DateTime.SpecifyKind(item.IssuedAtUtc, DateTimeKind.Utc);
                 var inWindow = events.Where(e => e.IsActive && ElectionClock.IsWithinWindow(e.ScheduleFrom, e.ScheduleTo, at))
-                                     .OrderByDescending(e => e.ScheduleFrom).FirstOrDefault();
+                                     .OrderByDescending(e => branchId.HasValue && e.BranchIds.Contains(branchId.Value))
+                                     .ThenByDescending(e => e.ScheduleFrom).FirstOrDefault();
+                var open = events.Where(e => e.Status == "Opened" && e.IsActive)
+                                 .OrderByDescending(e => branchId.HasValue && e.BranchIds.Contains(branchId.Value))
+                                 .ThenBy(e => e.EventId).FirstOrDefault();
                 return inWindow?.EventId ?? open?.EventId;
             }
 
@@ -250,7 +248,7 @@ namespace EVoting.Api.Controllers
                 var issuedAt = DateTime.SpecifyKind(item.IssuedAtUtc, DateTimeKind.Utc);
                 if (member.QrIssuedAt == null || member.QrIssuedAt < issuedAt) member.QrIssuedAt = issuedAt;
 
-                var eventId = EventFor(item);
+                var eventId = EventFor(item, member.BranchId);
                 if (eventId.HasValue)
                 {
                     // A desk re-sends a batch whose answer it never got: the same member, election and time is stored once.
@@ -308,10 +306,8 @@ namespace EVoting.Api.Controllers
         {
             if (req?.DeskNo is int d && !ValidDesk(d))
                 return BadRequest(new ApiError { Error = $"Desk must be a number from 1 to {MaxDeskNo}.", Code = "INVALID_DESK" });
-            var ev = await _db.Events.AsNoTracking().Include(e => e.EventBranches)
-                .FirstOrDefaultAsync(e => e.Status == "Opened" && e.IsActive, ct);
-            if (ev == null)
-                return Conflict(new ApiError { Error = "No election event is currently open.", Code = "NO_OPEN_EVENT" });
+            var (ev, refused) = await IssuingEventAsync(req?.EventId, id, ct);
+            if (refused != null) return refused;
 
             var member = await _db.Members.Include(m => m.Branch).FirstOrDefaultAsync(m => m.MemberId == id && m.IsActive, ct);
             if (member == null)
@@ -375,6 +371,43 @@ namespace EVoting.Api.Controllers
         }
 
         // ── Private helpers ─────────────────────────────────────────────────────
+
+        /// <summary>
+        /// The election a desk issues a slip for: the one the page names, which must be open (409 EVENT_CHANGED otherwise, so a page
+        /// that still shows an earlier election does not record against the wrong one); without a name the one open election, or -
+        /// when several Representative elections are open together (ConcurrentEvents option) - the open election of the member's branch.
+        /// </summary>
+        private async Task<(EventEntity ev, IActionResult? refused)> IssuingEventAsync(int? asked, int memberId, CancellationToken ct)
+        {
+            var open = await _db.Events.AsNoTracking().Include(e => e.EventBranches)
+                .Where(e => e.Status == "Opened" && e.IsActive).OrderBy(e => e.EventId).ToListAsync(ct);
+            if (open.Count == 0)
+                return (null!, Conflict(new ApiError { Error = "No election event is currently open.", Code = "NO_OPEN_EVENT" }));
+
+            if (asked is int a)
+            {
+                var named = open.FirstOrDefault(e => e.EventId == a);
+                return named != null
+                    ? (named, null)
+                    : (null!, Conflict(new ApiError
+                    {
+                        Error = "The open election has changed. Reload the page before issuing.",
+                        Detail = $"Asked for event {a}; the open event(s): {string.Join(", ", open.Select(e => e.EventId))}.",
+                        Code = "EVENT_CHANGED"
+                    }));
+            }
+            if (open.Count == 1) return (open[0], null);
+
+            var branchId = await _db.Members.AsNoTracking().Where(m => m.MemberId == memberId).Select(m => (int?)m.BranchId).FirstOrDefaultAsync(ct);
+            var mine = ConcurrentEvents.ForBranch(open, branchId);
+            return mine.Count == 1
+                ? (mine[0], null)
+                : (null!, Conflict(new ApiError
+                {
+                    Error = "More than one election is open. Choose the election, then try again.",
+                    Code = ConcurrentEvents.MultipleOpenCode
+                }));
+        }
 
         /// <summary>Registration desks are numbered 1..MaxDeskNo (chosen by the user at sign-in).</summary>
         internal const int MaxDeskNo = 30;

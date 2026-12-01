@@ -101,6 +101,7 @@ namespace EVoting.Api.Services
             var cache = scope.ServiceProvider.GetRequiredService<IDistributedCache>();
             var audit = scope.ServiceProvider.GetRequiredService<IAuditService>();   // no HttpContext here ⇒ actor = SYSTEM
             var gate  = scope.ServiceProvider.GetRequiredService<IEventOpenGate>();
+            bool concurrent = ConcurrentEvents.Allowed(scope.ServiceProvider.GetRequiredService<IConfiguration>());
 
             // ── TIMEZONE: Admin saves schedules as DateTime.Now (local Philippines time).
             // API server is on the same LAN machine → also local time.
@@ -134,8 +135,10 @@ namespace EVoting.Api.Services
                     // them). The scheduler then flipped between the two on EVERY tick — each one closed the other — and a
                     // later window also pre-empted an election that was still running inside its own window.
                     // An election that is open AND still inside its own window is never pre-empted: it finishes first.
+                    // Elections allowed to run together (ConcurrentEvents option) do not block each other.
                     var runningInWindow = events.FirstOrDefault(o => o.EventId != ev.EventId && o.Status == "Opened" &&
-                                                                     now >= o.ScheduleFrom && now < o.ScheduleTo);
+                                                                     now >= o.ScheduleFrom && now < o.ScheduleTo &&
+                                                                     !ConcurrentEvents.MayRunTogether(ev.EventType, o.EventType, concurrent));
                     if (runningInWindow != null)
                     {
                         if (_overlapLogged.Add(ev.EventId))
@@ -163,8 +166,9 @@ namespace EVoting.Api.Services
                     }
                     _notReadyLogged.Remove(ev.EventId);
 
-                    // Close any other open events first (only one open at a time)
-                    foreach (var other in events.Where(e => e.EventId != ev.EventId && e.Status == "Opened"))
+                    // Close any other open events first (only one open at a time, except elections allowed to run together)
+                    foreach (var other in events.Where(e => e.EventId != ev.EventId && e.Status == "Opened" &&
+                                                            !ConcurrentEvents.MayRunTogether(ev.EventType, e.EventType, concurrent)))
                     {
                         other.Status    = "Closed";
                         other.UpdatedAt = now;
@@ -210,7 +214,7 @@ namespace EVoting.Api.Services
             if (!anyChanged) return;
 
             // Evict cache so kiosk poll returns fresh data immediately
-            try   { await cache.RemoveAsync("current_open_event", ct); }
+            try   { await cache.RemoveAsync(EventStateService.CacheKeyCurrentEvent, ct); }
             catch (Exception ex) { _logger.LogWarning(ex, "[Scheduler] Cache evict failed (non-fatal)."); }
 
             // ── SignalR push — uses changedEvents (FIX Bug 2) ──────────────────
